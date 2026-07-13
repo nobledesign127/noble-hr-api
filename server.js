@@ -46,6 +46,16 @@ app.get('/health', (req, res) => {
 });
 
 /* ═══════════════════════════════════
+   LINE 通知 API（前端呼叫）
+═══════════════════════════════════ */
+app.post('/api/notify', async (req, res) => {
+  const { message } = req.body;
+  if (!message) return res.status(400).json({ error: '缺少訊息' });
+  await sendLineNotify(ESTHER_LINE_ID, message);
+  res.json({ success: true });
+});
+
+/* ═══════════════════════════════════
    員工 API
 ═══════════════════════════════════ */
 
