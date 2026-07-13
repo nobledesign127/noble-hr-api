@@ -14,6 +14,31 @@ const supabase = createClient(
 );
 
 /* ═══════════════════════════════════
+   LINE 推播通知
+═══════════════════════════════════ */
+const LINE_TOKEN = process.env.LINE_CHANNEL_TOKEN;
+const ESTHER_LINE_ID = 'U5b0281c36ad0b3eca858b136aca3d195';
+
+async function sendLineNotify(userId, message) {
+  if (!LINE_TOKEN) return;
+  try {
+    await fetch('https://api.line.me/v2/bot/message/push', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${LINE_TOKEN}`
+      },
+      body: JSON.stringify({
+        to: userId,
+        messages: [{ type: 'text', text: message }]
+      })
+    });
+  } catch(e) {
+    console.error('LINE 通知發送失敗', e.message);
+  }
+}
+
+/* ═══════════════════════════════════
    健康檢查
 ═══════════════════════════════════ */
 app.get('/health', (req, res) => {
@@ -156,6 +181,16 @@ app.post('/api/leaves', async (req, res) => {
     .select()
     .single();
   if (error) return res.status(500).json({ error: error.message });
+
+  // 通知 Esther
+  const leaveMap = {annual:'特休',sick:'病假',menstrual:'生理假',personal:'事假',comp:'補休'};
+  const leaveName = leaveMap[leave_type] || leave_type;
+  const emp = await supabase.from('employees').select('name').eq('id', emp_id).single();
+  const empName = emp.data?.name || emp_id;
+  sendLineNotify(ESTHER_LINE_ID,
+    `📋 請假申請通知\n\n員工：${empName}\n假別：${leaveName}\n日期：${start_date} ～ ${end_date}${reason ? '\n事由：' + reason : ''}\n\n請至系統審核 👉\nhttps://liff.line.me/2010371976-U8wLomXx`
+  );
+
   res.json(data);
 });
 
@@ -222,6 +257,12 @@ app.post('/api/expenses', async (req, res) => {
     .select()
     .single();
   if (error) return res.status(500).json({ error: error.message });
+
+  // 通知 Esther
+  sendLineNotify(ESTHER_LINE_ID,
+    `💳 代墊款申請通知\n\n員工：${emp_name}\n案場：${case_name}\n分類：${cat_name}\n金額：NT$${amount?.toLocaleString()}\n說明：${description}${invoice ? '\n發票：' + invoice : ''}\n\n請至系統審核 👉\nhttps://liff.line.me/2010371976-U8wLomXx`
+  );
+
   res.json(data);
 });
 
@@ -307,4 +348,185 @@ app.patch('/api/makeups/:id', async (req, res) => {
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`🚀 高尚空間設計 HR API 啟動於 port ${PORT}`);
+});
+
+/* ═══════════════════════════════════
+   加班申請 API
+═══════════════════════════════════ */
+
+// 申請加班
+app.post('/api/overtimes', async (req, res) => {
+  const { emp_id, emp_name, date, site_name, start_time, end_time, hours, reason } = req.body;
+  if (!emp_id || !date || !site_name || !hours) {
+    return res.status(400).json({ error: '缺少必要資料' });
+  }
+  const { data, error } = await supabase
+    .from('overtimes')
+    .insert([{ emp_id, emp_name, date, site_name, start_time, end_time, hours, reason }])
+    .select()
+    .single();
+  if (error) return res.status(500).json({ error: error.message });
+
+  // 通知 Esther
+  sendLineNotify(ESTHER_LINE_ID,
+    `⏰ 加班申請通知\n\n員工：${emp_name}\n日期：${date}\n案場：${site_name}\n時數：${hours} 小時${start_time ? '\n時間：' + start_time + '～' + end_time : ''}${reason ? '\n說明：' + reason : ''}\n\n請至系統審核 👉\nhttps://liff.line.me/2010371976-U8wLomXx`
+  );
+
+  res.json(data);
+});
+
+// 查詢加班申請（個人）
+app.get('/api/overtimes/:empId', async (req, res) => {
+  const { data, error } = await supabase
+    .from('overtimes')
+    .select('*')
+    .eq('emp_id', req.params.empId)
+    .order('created_at', { ascending: false });
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
+
+// 查詢所有加班（主管用）
+app.get('/api/overtimes', async (req, res) => {
+  const month = req.query.month;
+  let query = supabase.from('overtimes').select('*').order('date', { ascending: false });
+  if (month) query = query.gte('date', month + '-01').lte('date', month + '-31');
+  const { data, error } = await query;
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
+
+// 核准/拒絕加班
+app.patch('/api/overtimes/:id', async (req, res) => {
+  const { data, error } = await supabase
+    .from('overtimes')
+    .update(req.body)
+    .eq('id', req.params.id)
+    .select()
+    .single();
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
+
+/* ═══════════════════════════════════
+   月出勤報表 API
+═══════════════════════════════════ */
+
+app.get('/api/report/monthly', async (req, res) => {
+  const month = req.query.month || new Date().toISOString().slice(0, 7);
+  const start = month + '-01';
+  const end = month + '-31';
+
+  // 取得所有員工
+  const { data: employees } = await supabase
+    .from('employees')
+    .select('*')
+    .eq('status', 'active')
+    .not('employee_type', 'eq', 'external');
+
+  // 取得當月打卡
+  const { data: checkins } = await supabase
+    .from('checkins')
+    .select('*')
+    .gte('checked_at', start + 'T00:00:00')
+    .lte('checked_at', end + 'T23:59:59');
+
+  // 取得當月請假
+  const { data: leaves } = await supabase
+    .from('leave_requests')
+    .select('*')
+    .gte('start_date', start)
+    .lte('end_date', end)
+    .eq('status', 'approved');
+
+  // 取得當月加班
+  const { data: overtimes } = await supabase
+    .from('overtimes')
+    .select('*')
+    .gte('date', start)
+    .lte('date', end)
+    .eq('status', 'approved');
+
+  // 整理每個員工的報表
+  const report = employees.map(emp => {
+    const empCheckins = (checkins || []).filter(c => c.emp_id === emp.id);
+    const empLeaves = (leaves || []).filter(l => l.emp_id === emp.id);
+    const empOvertimes = (overtimes || []).filter(o => o.emp_id === emp.id);
+
+    // 計算出勤天數
+    const workDays = [...new Set(empCheckins.map(c => c.checked_at.slice(0, 10)))].length;
+
+    // 計算遲到（從09:30算，每超出1分鐘記錄）
+    const lateCheckins = empCheckins.filter(c => {
+      if (c.type !== 'in') return false;
+      const t = new Date(c.checked_at);
+      const mins = t.getHours() * 60 + t.getMinutes();
+      return mins > 9 * 60 + 30; // 超過09:30
+    });
+    const totalLateMins = lateCheckins.reduce((sum, c) => {
+      const t = new Date(c.checked_at);
+      const mins = t.getHours() * 60 + t.getMinutes();
+      return sum + (mins - (9 * 60 + 30));
+    }, 0);
+    const bufferMins = 30;
+    const overLateMins = Math.max(0, totalLateMins - bufferMins);
+    const latePenalty = overLateMins * 3;
+
+    // 請假統計
+    const leaveStats = {};
+    empLeaves.forEach(l => {
+      leaveStats[l.leave_type] = (leaveStats[l.leave_type] || 0) + 1;
+    });
+
+    // 加班統計
+    const totalOvertimeHours = empOvertimes.reduce((sum, o) => sum + (o.hours || 0), 0);
+    const overtimeSites = [...new Set(empOvertimes.map(o => o.site_name))].join('、');
+
+    return {
+      id: emp.id,
+      name: emp.name,
+      role: emp.role,
+      employee_type: emp.employee_type,
+      work_days: workDays,
+      late_count: lateCheckins.length,
+      late_mins: totalLateMins,
+      over_late_mins: overLateMins,
+      late_penalty: latePenalty,
+      annual_leave: leaveStats['annual'] || 0,
+      sick_leave: leaveStats['sick'] || 0,
+      personal_leave: leaveStats['personal'] || 0,
+      menstrual_leave: leaveStats['menstrual'] || 0,
+      comp_leave: leaveStats['comp'] || 0,
+      overtime_hours: totalOvertimeHours,
+      overtime_sites: overtimeSites,
+    };
+  });
+
+  res.json({ month, report });
+});
+
+/* ═══════════════════════════════════
+   CSV 匯出 API
+═══════════════════════════════════ */
+
+app.get('/api/report/csv', async (req, res) => {
+  const month = req.query.month || new Date().toISOString().slice(0, 7);
+
+  // 取得報表資料
+  const reportRes = await fetch(`http://localhost:${process.env.PORT || 3000}/api/report/monthly?month=${month}`);
+  const { report } = await reportRes.json();
+
+  // 產生 CSV
+  const headers = ['員工編號','姓名','職稱','類型','出勤天數','遲到次數','遲到分鐘','超出緩衝','遲到扣款','特休','病假','事假','生理假','補休','加班時數','加班案場'];
+  const rows = report.map(r => [
+    r.id, r.name, r.role, r.employee_type === 'intern' ? '實習' : '全職',
+    r.work_days, r.late_count, r.late_mins, r.over_late_mins, r.late_penalty,
+    r.annual_leave, r.sick_leave, r.personal_leave, r.menstrual_leave, r.comp_leave,
+    r.overtime_hours, r.overtime_sites || '-'
+  ]);
+
+  const csv = '\uFEFF' + [headers, ...rows].map(r => r.join(',')).join('\n');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="出勤報表_${month}.csv"`);
+  res.send(csv);
 });
