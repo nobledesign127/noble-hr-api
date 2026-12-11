@@ -280,7 +280,7 @@ app.post('/api/leaves/:id/notify-need-info', async (req, res) => {
 
   needInfoLastSent.set(id, Date.now());
   await sendLineNotify(emp.line_id,
-    `📝 請假補件通知\n\n你的${leaveName}（${dateText}）需要補件：\n${leave.review_note}\n\n請在打卡系統重新送單並附上證明，或直接傳給行政。\nhttps://liff.line.me/2010371976-U8wLomXx`
+    `📝 請假補件通知\n\n你的${leaveName}（${dateText}）需要補件：\n${leave.review_note}\n\n請打開打卡系統的「請假」頁，在這張假單按「📎 補上證明照片」上傳（可多張），或直接傳給行政。\nhttps://liff.line.me/2010371976-U8wLomXx`
   );
   res.json({ success: true });
 });
