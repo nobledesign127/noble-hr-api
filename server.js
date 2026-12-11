@@ -241,6 +241,50 @@ app.patch('/api/leaves/:id', async (req, res) => {
   res.json(data);
 });
 
+// 補件通知：只對「狀態為 need_info 且已寫入補件說明」的假單，推播給該員工本人。
+// 訊息內容完全由資料庫的假單資料組成，不接受呼叫端自訂文字，避免被拿來亂發訊息。
+const needInfoLastSent = new Map(); // 假單 id -> 上次推播時間，30 秒內不重複推播
+app.post('/api/leaves/:id/notify-need-info', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: '假單編號錯誤' });
+
+  const last = needInfoLastSent.get(id) || 0;
+  if (Date.now() - last < 30 * 1000) {
+    return res.status(429).json({ error: '請稍後再試' });
+  }
+
+  const { data: leave, error } = await supabase
+    .from('leave_requests')
+    .select('id, emp_id, leave_type, start_date, end_date, status, review_note')
+    .eq('id', id)
+    .single();
+  if (error || !leave) return res.status(404).json({ error: '找不到假單' });
+  if (leave.status !== 'need_info' || !leave.review_note) {
+    return res.status(400).json({ error: '此假單不是待補件狀態' });
+  }
+
+  const { data: emp } = await supabase
+    .from('employees')
+    .select('name, line_id, status')
+    .eq('id', leave.emp_id)
+    .single();
+  if (!emp || emp.status !== 'active' || !emp.line_id) {
+    return res.status(400).json({ error: '員工未綁定 LINE 或已停用' });
+  }
+
+  const leaveMap = {annual:'特休',sick:'病假',menstrual:'生理假',personal:'事假',comp:'補休',checkup:'產檢假'};
+  const leaveName = leaveMap[leave.leave_type] || leave.leave_type;
+  const dateText = leave.start_date === leave.end_date
+    ? leave.start_date
+    : `${leave.start_date} ～ ${leave.end_date}`;
+
+  needInfoLastSent.set(id, Date.now());
+  await sendLineNotify(emp.line_id,
+    `📝 請假補件通知\n\n你的${leaveName}（${dateText}）需要補件：\n${leave.review_note}\n\n請在打卡系統重新送單並附上證明，或直接傳給行政。\nhttps://liff.line.me/2010371976-U8wLomXx`
+  );
+  res.json({ success: true });
+});
+
 // 刪除假單（行政/老闆）
 app.delete('/api/leaves/:id', async (req, res) => {
   const { error } = await supabase
