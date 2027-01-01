@@ -5,7 +5,7 @@ const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 
 // Supabase 連線
 const supabase = createClient(
@@ -458,6 +458,163 @@ app.patch('/api/overtimes/:id', async (req, res) => {
     .eq('id', req.params.id)
     .select()
     .single();
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
+
+/* ═══════════════════════════════════
+   工作日誌 API
+═══════════════════════════════════ */
+const WORKLOG_LIST_COLS =
+  'id, emp_id, emp_name, date, went_site, site_names, progress, crews, issues, tomorrow, need_decision, photo_count, created_at, updated_at';
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const cleanText = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+
+// 案場清單（all=1 時連停用的也回傳，管理畫面用）
+app.get('/api/worklog-sites', async (req, res) => {
+  let q = supabase.from('worklog_sites').select('*').order('sort_order').order('id');
+  if (req.query.all !== '1') q = q.eq('active', true);
+  const { data, error } = await q;
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
+
+app.post('/api/worklog-sites', async (req, res) => {
+  const name = cleanText(req.body.name, 60);
+  if (!name) return res.status(400).json({ error: '請填案場名稱' });
+  const { data, error } = await supabase
+    .from('worklog_sites')
+    .insert([{ name, sort_order: 100 }])
+    .select()
+    .single();
+  if (error) {
+    const dup = /duplicate|unique/i.test(error.message);
+    return res.status(dup ? 409 : 500).json({ error: dup ? '案場名稱已存在' : error.message });
+  }
+  res.json(data);
+});
+
+app.patch('/api/worklog-sites/:id', async (req, res) => {
+  const upd = {};
+  if (typeof req.body.active === 'boolean') upd.active = req.body.active;
+  if (typeof req.body.name === 'string' && req.body.name.trim()) upd.name = cleanText(req.body.name, 60);
+  if (!Object.keys(upd).length) return res.status(400).json({ error: '沒有要更新的內容' });
+  const { data, error } = await supabase
+    .from('worklog_sites')
+    .update(upd)
+    .eq('id', req.params.id)
+    .select()
+    .single();
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
+
+// 送出／修改當日日誌（同一人同一天只有一筆，重送＝覆蓋）
+app.post('/api/worklogs', async (req, res) => {
+  const b = req.body || {};
+  const date = b.date;
+  const progress = cleanText(b.progress, 3000);
+  if (!b.emp_id || !date || !DATE_RE.test(date)) return res.status(400).json({ error: '缺少必要資料' });
+  if (!progress) return res.status(400).json({ error: '請填今日進度' });
+
+  const { data: emp, error: empErr } = await supabase
+    .from('employees')
+    .select('id, name, status, worklog_photo_enabled')
+    .eq('id', b.emp_id)
+    .single();
+  if (empErr || !emp) return res.status(400).json({ error: '找不到員工' });
+  if (emp.status !== 'active') return res.status(403).json({ error: '此帳號已停用' });
+
+  // 沒帶 photos 欄位＝不動原有照片（編輯文字時不會把照片洗掉）；帶了就整批取代
+  let photos = null;
+  if (Array.isArray(b.photos)) {
+    if (b.photos.length && !emp.worklog_photo_enabled) return res.status(403).json({ error: '此帳號未開放上傳照片' });
+    photos = b.photos
+      .filter(p => typeof p === 'string' && p.startsWith('data:image/') && p.length < 600000)
+      .slice(0, 3);
+  }
+
+  const siteNames = Array.isArray(b.site_names)
+    ? b.site_names.map(x => cleanText(x, 60)).filter(Boolean).slice(0, 10)
+    : [];
+
+  const row = {
+    emp_id: emp.id,
+    emp_name: emp.name,
+    date,
+    went_site: !!b.went_site,
+    site_names: siteNames,
+    progress,
+    crews: cleanText(b.crews, 500) || null,
+    issues: cleanText(b.issues, 2000) || null,
+    tomorrow: cleanText(b.tomorrow, 1000) || null,
+    need_decision: !!b.need_decision,
+    updated_at: new Date().toISOString()
+  };
+  if (photos) { row.photos = photos; row.photo_count = photos.length; }
+  const { data, error } = await supabase
+    .from('worklogs')
+    .upsert([row], { onConflict: 'emp_id,date' })
+    .select(WORKLOG_LIST_COLS)
+    .single();
+  if (error) return res.status(500).json({ error: error.message });
+
+  if (row.need_decision) {
+    sendLineNotify(ESTHER_LINE_ID,
+      `📝 工作日誌：需要決定\n\n員工：${emp.name}\n日期：${date}${siteNames.length ? '\n案場：' + siteNames.join('、') : ''}\n進度：${progress.slice(0, 120)}${row.issues ? '\n待處理：' + row.issues.slice(0, 120) : ''}`
+    );
+  }
+  res.json(data);
+});
+
+// 沒填日誌的人（某一天）：在職、已到職、當天沒有整天請假、沒有日誌
+// 這條路由必須放在 /api/worklogs/:id 之前
+app.get('/api/worklogs/missing', async (req, res) => {
+  const date = req.query.date;
+  if (!date || !DATE_RE.test(date)) return res.status(400).json({ error: '缺少日期' });
+  const [emps, logs, leaves] = await Promise.all([
+    supabase.from('employees').select('id, name, hire_date, status').eq('status', 'active'),
+    supabase.from('worklogs').select('emp_id').eq('date', date),
+    supabase.from('leave_requests').select('emp_id, day_part')
+      .eq('status', 'approved').lte('start_date', date).gte('end_date', date)
+  ]);
+  const err = emps.error || logs.error || leaves.error;
+  if (err) return res.status(500).json({ error: err.message });
+  const done = new Set(logs.data.map(l => l.emp_id));
+  const offFull = new Set(leaves.data.filter(l => !l.day_part || l.day_part === 'full').map(l => l.emp_id));
+  const missing = emps.data
+    .filter(e => (!e.hire_date || e.hire_date <= date) && !done.has(e.id) && !offFull.has(e.id))
+    .map(e => ({ emp_id: e.id, name: e.name }));
+  res.json(missing);
+});
+
+// 日誌照片（依需要才載入，清單不帶照片以免太慢）
+app.get('/api/worklogs/:id/photos', async (req, res) => {
+  const { data, error } = await supabase
+    .from('worklogs')
+    .select('photos')
+    .eq('id', req.params.id)
+    .single();
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data.photos || []);
+});
+
+// 查詢日誌：?date=YYYY-MM-DD（全員）、?emp_id=B001&month=YYYY-MM、或單獨 ?month=
+app.get('/api/worklogs', async (req, res) => {
+  const { date, month, emp_id } = req.query;
+  let q = supabase.from('worklogs').select(WORKLOG_LIST_COLS)
+    .order('date', { ascending: false }).order('emp_name');
+  if (date) {
+    if (!DATE_RE.test(date)) return res.status(400).json({ error: '日期格式錯誤' });
+    q = q.eq('date', date);
+  } else if (month) {
+    if (!/^\d{4}-\d{2}$/.test(month)) return res.status(400).json({ error: '月份格式錯誤' });
+    q = q.gte('date', month + '-01').lte('date', month + '-31');
+  } else {
+    q = q.limit(60);
+  }
+  if (emp_id) q = q.eq('emp_id', emp_id);
+  const { data, error } = await q;
   if (error) return res.status(500).json({ error: error.message });
   res.json(data);
 });
