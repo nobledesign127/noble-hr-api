@@ -522,9 +522,13 @@ app.get('/api/report/monthly', async (req, res) => {
       const mins = t.getHours() * 60 + t.getMinutes();
       return sum + (mins - (9 * 60 + 30));
     }, 0);
+    // 2027/1 起：取消月緩衝與每分鐘 NT$3，改扣全勤（累計遲到 1~30 分扣 500、31~60 分扣 1000、61 分以上扣 2000）
+    // 2026 年（含）以前維持舊算法
+    const rules2027 = month >= '2027-01';
     const bufferMins = 30;
-    const overLateMins = Math.max(0, totalLateMins - bufferMins);
-    const latePenalty = overLateMins * 3;
+    const overLateMins = rules2027 ? 0 : Math.max(0, totalLateMins - bufferMins);
+    const fullAttDeduct = totalLateMins <= 0 ? 0 : totalLateMins <= 30 ? 500 : totalLateMins <= 60 ? 1000 : 2000;
+    const latePenalty = rules2027 ? fullAttDeduct : overLateMins * 3;
 
     // 請假統計
     const leaveStats = {};
@@ -571,7 +575,7 @@ app.get('/api/report/csv', async (req, res) => {
   const { report } = await reportRes.json();
 
   // 產生 CSV
-  const headers = ['員工編號','姓名','職稱','類型','出勤天數','遲到次數','遲到分鐘','超出緩衝','遲到扣款','特休','病假','事假','生理假','補休','加班時數','加班案場'];
+  const headers = ['員工編號','姓名','職稱','類型','出勤天數','遲到次數','遲到分鐘','超出緩衝','遲到／全勤扣款','特休','病假','事假','生理假','補休','加班時數','加班案場'];
   const rows = report.map(r => [
     r.id, r.name, r.role, r.employee_type === 'intern' ? '實習' : '全職',
     r.work_days, r.late_count, r.late_mins, r.over_late_mins, r.late_penalty,
